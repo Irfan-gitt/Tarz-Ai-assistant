@@ -67,7 +67,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DB_PATH = os.getenv("TARZ_MEMORY_DB", str(ROOT / "tarz_memory_qdrant"))
 COLLECTION = "tarz_memory"
 USER_ID = "local"
-# defined in config_settings/config.py
+
 _JINA = MODEL_CONFIGS[EMBEDDING_MODELS[0]]
 JINA_URL = _JINA["base_url"]
 EMBED_MODEL = _JINA["model"]
@@ -339,8 +339,10 @@ AI: {ai_reply}
         if kind == "tool_result" and not EXPLICIT_MEMORY_RE.search(user_input):
             continue
         importance = min(5, max(1, int(m.get("importance", 3))))
-        carries_past_event = bool(answered_followups) and kind == "event" and not m.get("follow_up")
-        when = {} if retract else _when_fields(m, now, allow_past=carries_past_event)
+        carries_past_event = bool(
+            answered_followups) and kind == "event" and not m.get("follow_up")
+        when = {} if retract else _when_fields(
+            m, now, allow_past=carries_past_event)
         if when.get("event_at"):
             text = _ensure_date(text, when["event_at"], len(
                 str(m.get("event_at")).strip()) > 10)
@@ -499,7 +501,8 @@ def _close_answered_loops(user_input: str, ai_reply: str) -> list[dict]:
     candidates = {str(p.id): p for p in [*asked, *due_open]}
     if not candidates:
         return []
-    listing = "\n".join(f'- id={pid}: {p.payload["text"]}' for pid, p in candidates.items())
+    listing = "\n".join(
+        f'- id={pid}: {p.payload["text"]}' for pid, p in candidates.items())
     prompt = f"""TARZ has a follow-up pending about these planned events. It may already have asked,
 or the user may be volunteering an outcome now:
 {listing}
@@ -581,7 +584,8 @@ def save_imp_context(user_input: str, ai_reply: str) -> list[dict]:
             print(f"[memory] Follow-up check skipped: {type(e).__name__}: {e}")
 
         try:
-            memories = extract_memories(user_input, ai_reply, answered_followups)
+            memories = extract_memories(
+                user_input, ai_reply, answered_followups)
         except Exception as e:
             print(f"[memory] Extraction skipped: {type(e).__name__}: {e}")
             return []
@@ -670,7 +674,8 @@ def has_pending_followups() -> bool:
     now = _now()
     _expire_loops(now)
     with _db_lock:
-        points = _scroll_all(_loop_filter(ASKED)) + _scroll_all(_loop_filter(OPEN))
+        points = _scroll_all(_loop_filter(ASKED)) + \
+            _scroll_all(_loop_filter(OPEN))
     for point in points:
         if point.payload.get("follow_up_status") == ASKED:
             return True
@@ -744,8 +749,10 @@ def _scroll_all(flt: models.Filter | None = None) -> list:
 def _prune_low_value_tool_results() -> int:
     """Archive old routine tool results rated as low importance."""
     flt = models.Filter(must=[
-        models.FieldCondition(key="status", match=models.MatchValue(value=ACTIVE)),
-        models.FieldCondition(key="kind", match=models.MatchValue(value="tool_result")),
+        models.FieldCondition(
+            key="status", match=models.MatchValue(value=ACTIVE)),
+        models.FieldCondition(
+            key="kind", match=models.MatchValue(value="tool_result")),
     ])
     points = _scroll_all(flt)
     ids = [str(point.id) for point in points
@@ -790,7 +797,8 @@ def show_all_context(include_history: bool = False):
 
 _pruned_tool_results = _prune_low_value_tool_results()
 if _pruned_tool_results:
-    print(f"[memory] Archived {_pruned_tool_results} low-importance routine tool result(s).")
+    print(
+        f"[memory] Archived {_pruned_tool_results} low-importance routine tool result(s).")
 
 print("\n⭐ IMPORTANT (4+):")
 for m in get_important_memories(min_importance=4, limit=50):
