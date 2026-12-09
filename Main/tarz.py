@@ -25,7 +25,7 @@ from config_settings.config import TOOL_CALLING_LLMS, CLASSIFY_LLMS, PLAIN_LLMS
 from Prompts.prompt import SYSTEM, SUPERVISOR_PROMPT
 from Vison.vision import vision_verify_system
 from langchain_core.messages import SystemMessage, HumanMessage, ToolMessage, AIMessage
-from Tools.gmail import send_email, read_emails, search_emails
+from Tools.Dedicated_Tools.gmail import send_email, read_emails, search_emails
 from Tools.calendar_tool import create_event, list_events, delete_event
 from Tools.real_time_data import rt_data
 from Tools.Dedicated_Tools.spotify_gui import spotify_play_song, spotify_play_playlist
