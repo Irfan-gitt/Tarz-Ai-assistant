@@ -15,15 +15,11 @@ temp/
 
 # Secrets and local auth
 Tools/Dedicated_Tools/gmail_credentials.json
-Tools/Dedicated_Tools/gmail_credentials.json
 Tools/Dedicated_Tools/gmail_token.pickle
 *.pickle
 
 # Runtime output and generated media
 output/
-
-screen.png
-temp/
 
 # Local memory/vector databases
 memory/
@@ -37,6 +33,7 @@ Audio/wakeword_data/
 # Local caches
 .cache
 .pytest_cache/
+.langgraph_api/
 
 *.onnx
 *.onnx.json
