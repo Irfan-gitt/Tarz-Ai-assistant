@@ -41,10 +41,8 @@ class Api:
         self._dialog_waiting = {}
         v3.set_ui_hooks(ask=self._ask_from_ui, confirm=self._confirm_from_ui)
         v3.PRINT_OUTPUT = False
-        v3.set_human_hooks(confirm=self._confirm_from_ui, ask=self._ask_from_ui, cancel=cancel_event)
         self._graph = v3.build_graph()
         v3.GRAPH = self._graph
-        v3.start_scheduler(v3.run_scheduled, confirm=self._confirm_from_ui)
         self._history: list = []
         self._lock = threading.Lock()
         self._request_running = threading.Event()
@@ -75,6 +73,7 @@ class Api:
             self._settings = dict(DEFAULT_SETTINGS)
         self._voice_activity = "listening" if self._settings.get(
             "background_listening") else "idle"
+        v3.start_scheduler(v3.run_scheduled, confirm=self._confirm_from_ui)
 
     def get_voice_settings(self) -> dict:
         return dict(self._settings)
@@ -187,7 +186,9 @@ class Api:
                     self._dock_state["active"] = event.get("text", "Working…")
         elif kind == "finished":
             with self._dock_lock:
-                self._dock_state.update({"state": "done", "active": "Task complete"})
+                ok = event.get("ok")
+                self._dock_state.update({"state": "done" if ok else "error",
+                                         "active": "Task complete" if ok else "Task incomplete"})
                 self._dock_state["done_at"] = time.monotonic()
 
     def get_audio_devices(self) -> dict:
@@ -316,8 +317,6 @@ class Api:
             except Exception:
                 pass
             self._stop_hotkey = None
-        if v3._last_save is not None:
-            v3._last_save.join(timeout=15)
 
     def stop_current_task(self) -> dict:
         """Request cancellation of the active chat or speech task."""
@@ -431,32 +430,37 @@ class Api:
         text = (text or "").strip()
         if not text:
             return {"ok": False, "error": "Type a message first."}
-        with self._lock:
+        with self._lock, v3.graph_lock:
             cancel_event.clear()
             self._request_running.set()
-            self._set_dock_state("working", text, "Planning your request…")
+            self._set_dock_state("working", text, "Thinking…")
             background_voice = bool(self._settings.get("background_listening"))
             try:
                 if background_voice:
                     self._set_voice_activity("thinking")
                 result = self._graph.invoke(
-                    {"user_text": text, "messages": self._history}, {"recursion_limit": 40})
+                    {"user_text": text, "messages": self._history}, config={"recursion_limit": 40})
                 self._history = result["messages"][-v3.WINDOW:]
-                reply = result.get("spoken") or result.get("final") or "Done."
+                reply = result.get("spoken") or result.get("final") or v3.UNCONFIRMED
+                ok = bool(result.get("last", {}).get("ok")) and not result.get("blocked")
                 with self._dock_lock:
-                    self._dock_state.update({"state": "done", "active": reply[:220]})
+                    self._dock_state.update({"state": "done" if ok else "error", "active": reply[:220]})
                     self._dock_state["done_at"] = time.monotonic()
                 if background_voice:
                     get_orb().update_caption(reply)
                 if self._settings["tts_enabled"] and self._settings["tts_provider"] != "off":
                     if background_voice:
                         self._set_voice_activity("speaking")
-                    speak(reply, provider=self._settings["tts_provider"],
-                          output_device=self._settings["output_device"],
-                          speed=self._settings["speed"], volume=self._settings["volume"])
-                return {"ok": True, "reply": reply}
+                    try:
+                        speak(reply, provider=self._settings["tts_provider"],
+                              output_device=self._settings["output_device"],
+                              speed=self._settings["speed"], volume=self._settings["volume"])
+                    except Exception as exc:
+                        # A playback failure cannot undo a completed action.
+                        print(f"[speech] Playback stopped: {type(exc).__name__}")
+                return {"ok": True, "reply": reply} if ok else {"ok": False, "error": reply}
             except TaskCancelled:
-                self._set_dock_state("done", text, "Stopped.")
+                self._set_dock_state("error", text, "Stopped.")
                 return {"ok": False, "error": "Request cancelled."}
             except Exception as exc:
                 self._set_dock_state("error", text, f"Task failed: {type(exc).__name__}")
