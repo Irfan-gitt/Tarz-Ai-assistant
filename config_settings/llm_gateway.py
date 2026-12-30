@@ -15,12 +15,15 @@ next model. Unexpected errors (bugs) are raised, not swallowed.
   * Token accounting uses the model's real usage_metadata when available.
 """
 
+import asyncio
 import logging
 import re
 import threading
 import time
 from collections import deque
 from typing import Callable, Optional, Sequence
+
+from langchain_core.messages import AIMessage
 
 log = logging.getLogger("tarz.llm")
 
@@ -73,8 +76,9 @@ def _parse_duration(text: str) -> Optional[float]:
 
 
 def retry_after_seconds(exc: Exception, text: str = "") -> Optional[float]:
-    """How long the provider says to wait: Retry-After header, else 'try again in 7.2s' in the message."""
-    headers = getattr(getattr(exc, "response", None), "headers", None)
+    """Prefer the provider's retry interval or reset time over a text estimate."""
+    # The OpenRouter SDK exposes headers directly, other SDKs use response.headers.
+    headers = getattr(exc, "headers", None) or getattr(getattr(exc, "response", None), "headers", None)
     if headers:
         try:
             value = headers.get("retry-after")
@@ -83,6 +87,14 @@ def retry_after_seconds(exc: Exception, text: str = "") -> Optional[float]:
         if value:
             try:
                 return float(value)
+            except (TypeError, ValueError):
+                pass
+        # OpenRouter's free-model 429 can supply only a Unix timestamp in ms.
+        if getattr(exc, "raw_response", None) is not None:
+            try:
+                reset = float(headers.get("x-ratelimit-reset")) / 1000 - time.time()
+                if reset > 0:
+                    return reset
             except (TypeError, ValueError):
                 pass
     match = _HINT.search(text or f"{exc}".lower())
@@ -110,8 +122,7 @@ def classify_error(exc: Exception) -> Optional[tuple[str, float]]:
         k in text for k in ("rate limit", "rate_limit", "ratelimit", "quota", "resource_exhausted")
     ):
         hint = retry_after_seconds(exc, text)
-        cooldown = RATE_LIMIT_COOLDOWN if hint is None else min(
-            max(hint + 0.5, 1.0), DEAD_COOLDOWN)
+        cooldown = RATE_LIMIT_COOLDOWN if hint is None else max(hint + 0.5, 1.0)
         return "rate", cooldown
     if status == 404 or any(k in text for k in ("decommission", "model_not_found")):
         return "model", DEAD_COOLDOWN
@@ -124,6 +135,23 @@ def classify_error(exc: Exception) -> Optional[tuple[str, float]]:
     ):
         return "model", 0.0
     return None
+
+
+def visible_text(content, *, separator="\n") -> str:
+    """Read text content without including provider reasoning or signatures."""
+    if isinstance(content, str):
+        return content.strip()
+    parts = []
+    for block in content if isinstance(content, (list, tuple)) else ():
+        if isinstance(block, str):
+            parts.append(block)
+            continue
+        kind = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+        if kind in ("text", "output_text") or (isinstance(block, dict) and block.keys() == {"text"}):
+            text = block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+            if isinstance(text, str):
+                parts.append(text)
+    return separator.join(parts).strip()
 
 
 def _estimate_tokens(messages) -> int:
@@ -198,7 +226,7 @@ class LLMGateway:
             rpm, tpm = lim.get("rpm"), lim.get("tpm")
             if rpm and len(q) >= rpm:
                 wait = max(wait, q[0][0] + USAGE_WINDOW - now)
-            if tpm and est <= tpm:                  # a request bigger than the budget can never fit: let the API decide
+            if tpm:
                 need = sum(tok for _, tok in q) + est - tpm
                 if need > 0:
                     acc, free_at = 0, now + USAGE_WINDOW
@@ -210,17 +238,14 @@ class LLMGateway:
                     wait = max(wait, free_at - now)
         return max(0.0, wait)
 
-    def _candidates(self, provider, model_id, keys, est, respect, now):
+    def _candidates(self, provider, model_id, keys, est, now):
         """-> ([(index, key) least-loaded first], seconds until the soonest busy key frees up)"""
         rows = []
         for index, key in enumerate(keys, start=1):
             wait = self._key_wait(provider, key, model_id, est, now)
-            cooldown_wait = self._cooldown_wait(provider, key, model_id, now)
             used = sum(tok for _, tok in self._window(
                 self._bucket(provider, key, model_id), now))
-            # A short fallback may bypass our estimate, never a provider cooldown.
-            eligible_wait = wait if respect else cooldown_wait
-            rows.append((eligible_wait, used, self._last_used.get(
+            rows.append((wait, used, self._last_used.get(
                 (provider, key), 0.0), index, key))
         ready = [r for r in rows if r[0] <= 0]
         busy = [r[0] for r in rows if r[0] > 0]
@@ -262,9 +287,12 @@ class LLMGateway:
         with self._lock:
             self._model_cursors[models] = (models.index(name) + 1) % len(models)
 
-    def _reserve(self, provider, key, model_id, est, now) -> list:
+    def _reserve(self, provider, key, model_id, est, now) -> list | None:
         entry = [now, est]
         with self._lock:
+            # Another thread may have reserved the remaining quota since selection.
+            if self._key_wait(provider, key, model_id, est, now) > 0:
+                return None
             self._window(self._bucket(provider, key, model_id),
                          now).append(entry)
             self._last_used[(provider, key)] = now
@@ -294,11 +322,13 @@ class LLMGateway:
             self._sleep(min(left, 1.0))
 
     # ---- one pass over the priority list ----
-    def _pass(self, models, call, est, respect, failures):
+    def _pass(self, models, call, est, failures, retry_until=None):
         """-> (done, result, attempted, soonest_wait)"""
         attempted, soonest = False, None
-        route_models = tuple(models)
-        for name in self._rotated_models(route_models):
+        # Keep the variable-latency free router available only as a fallback.
+        fallback = tuple(n for n in models if self._configs.get(n, {}).get("model") == "openrouter/free")
+        route_models = tuple(n for n in models if n not in fallback)
+        for name in (*self._rotated_models(route_models), *fallback):
             settings = self._configs.get(name)
             if settings is None:
                 raise LLMError(f"Unknown model config '{name}'")
@@ -307,8 +337,7 @@ class LLMGateway:
             model_id = self._model_id(name, settings)
 
             if not keys:
-                if respect:
-                    failures.append(f"{name}: no API keys for '{provider}'")
+                failures.append(f"{name}: no API keys for '{provider}'")
                 continue
             now = self._clock()
             with self._lock:
@@ -322,20 +351,24 @@ class LLMGateway:
 
             with self._lock:
                 order, key_soonest = self._candidates(
-                    provider, model_id, keys, est, respect, now)
+                    provider, model_id, keys, est, now)
             if key_soonest is not None:
                 soonest = key_soonest if soonest is None else min(
                     soonest, key_soonest)
                 if not order:
                     failures.append(
-                        f"{name}: all keys are rate-limited or cooling down")
+                        f"{name}: quota or cooldown active for {key_soonest:.1f}s")
 
             for index, key in order:
                 if self._cancel_check:
                     self._cancel_check()
-                attempted = True
                 started = self._clock()
+                if retry_until is not None and started >= retry_until:
+                    raise AllModelsFailed([*failures, "Model fallback time budget exhausted"])
                 entry = self._reserve(provider, key, model_id, est, started)
+                if entry is None:
+                    continue
+                attempted = True
                 try:
                     result = call(name, settings, key)
                 except Exception as exc:
@@ -346,8 +379,8 @@ class LLMGateway:
                     scope, cooldown = verdict
                     failures.append(
                         f"{name}#key{index}: {type(exc).__name__}: {str(exc)[:200]}")
-                    log.warning("model=%s key=#%d failed scope=%s cooldown=%.1fs err=%s",
-                                name, index, scope, cooldown, type(exc).__name__)
+                    log.warning("model=%s key=#%d failed after %.2fs scope=%s cooldown=%.1fs err=%s",
+                                name, index, self._clock() - started, scope, cooldown, type(exc).__name__)
                     if scope == "auth":
                         self._block(("auth", provider, key), cooldown)
                         continue
@@ -362,50 +395,64 @@ class LLMGateway:
                     break
 
                 usage = getattr(result, "usage_metadata", None)
-                if isinstance(usage, dict) and usage.get("total_tokens"):
-                    entry[1] = int(usage["total_tokens"])
-                self._advance_after_model(route_models, name)
+                if not isinstance(usage, dict):
+                    usage = {}
+                if usage.get("total_tokens"):
+                    with self._lock:
+                        entry[1] = int(usage["total_tokens"])
+                if name in route_models:
+                    self._advance_after_model(route_models, name)
                 if any(model.endswith("_nvidia") for model in route_models):
                     print(f"[llm] selected model={name} provider={provider} key=#{index} "
                           f"latency={self._clock() - started:.2f}s")
-                log.info("model=%s key=#%d tokens=%s latency=%.2fs",
-                         name, index, entry[1], self._clock() - started)
+                elapsed = self._clock() - started
+                log.log(logging.WARNING if elapsed >= 5 else logging.INFO,
+                        "model=%s key=#%d tokens=%s input=%s output=%s latency=%.2fs",
+                        name, index, entry[1], usage.get("input_tokens", "?"),
+                        usage.get("output_tokens", "?"), elapsed)
                 return True, result, True, None
         return False, None, attempted, soonest
 
     def run(self, models: Sequence[str], call: Callable[[str, dict, str], object], *,
-            est_tokens: int = DEFAULT_EST_TOKENS, max_wait: float = MAX_WAIT):
+            est_tokens: int = DEFAULT_EST_TOKENS, max_wait: float = MAX_WAIT,
+            retry_budget_s: float | None = None):
         """Run call(model_name, settings, api_key) with load-spread key rotation and model fallback.
 
         Works for any provider (Moondream, Cartesia, raw Groq vision, ...).
         est_tokens: rough size of this call, used to pick a key with enough headroom.
+        retry_budget_s: stop starting fallback requests after this interval.
+        An in-flight request still follows its provider timeout.
         """
+        retry_until = None if retry_budget_s is None else self._clock() + retry_budget_s
         failures: list[str] = []
         waited = 0.0
         while True:
             done, result, attempted, soonest = self._pass(
-                models, call, est_tokens, True, failures)
+                models, call, est_tokens, failures, retry_until)
             if done:
                 return result
             if attempted:                    # real calls were made and every one failed
                 raise AllModelsFailed(failures)
-            if soonest is not None and waited + soonest <= max_wait:
+            if (soonest is not None and waited + soonest <= max_wait
+                    and (retry_until is None or self._clock() + soonest + 0.05 < retry_until)):
                 log.info(
                     "all keys busy, waiting %.1fs for one to free up", soonest)
                 self._pause(soonest + 0.05)
                 waited += max(soonest, 0.05)
                 continue
             break
-        # Stay responsive when only local estimates say to wait, but never retry
-        # a provider-reported rate/auth cooldown or model-outage cooldown early.
-        done, result, _a, _s = self._pass(
-            models, call, est_tokens, False, failures)
-        if done:
-            return result
         raise AllModelsFailed(failures or [
             "All configured models are cooling down; retry after their cooldowns expire."])
 
     # ---- LangChain helpers ----
+    @staticmethod
+    def _bind(client, tools, schema):
+        if tools:
+            client = client.bind_tools(list(tools))
+        if schema:
+            client = client.with_structured_output(schema)
+        return client
+
     def client(self, name: str, key: str, tools: Optional[Sequence] = None, schema: Optional[type] = None):
         """The cached LangChain model for (config name, key), optionally with tools / structured output."""
         tool_key = tuple(getattr(t, "name", repr(t))
@@ -414,28 +461,68 @@ class LLMGateway:
         with self._lock:
             client = self._clients.get(cache_key)
         if client is None:
-            client = self._client_factory(name, key)
-            if tools:
-                client = client.bind_tools(list(tools))
-            if schema:
-                client = client.with_structured_output(schema)
+            client = self._bind(self._client_factory(name, key), tools, schema)
             with self._lock:
                 self._clients[cache_key] = client
         return client
 
+    async def _free_router(self, name, key, tools, schema, history, options, deadline):
+        # A read timeout restarts on each chunk. Cancel the whole inference at
+        # the deadline, including responses that keep sending small chunks.
+        # The SDK's async connection pool belongs to this invocation's event loop.
+        model = self._client_factory(name, key)
+        with model.client:
+            async with model.client:
+                client = self._bind(model, tools, schema)
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    raise TimeoutError("OpenRouter time budget exhausted")
+                return await asyncio.wait_for(client.ainvoke(history, **options), remaining)
+
     def invoke(self, models: Sequence[str], messages: list, *,
                tools: Optional[Sequence] = None, schema: Optional[type] = None,
-               est_tokens: Optional[int] = None):
+               groq_options: Optional[dict] = None,
+               est_tokens: Optional[int] = None, retry_budget_s: float | None = None):
         if tools and schema:
             raise ValueError("Use either tools or schema, not both.")
+        deadline = None if retry_budget_s is None else self._clock() + retry_budget_s
+
+        # Gemini requires its original signature on function calls in this turn.
+        # A call issued by another provider cannot be continued through Gemini.
+        calls = [m for m in messages if isinstance(m, AIMessage) and m.tool_calls] if tools else []
+        if any(not m.additional_kwargs.get("__gemini_function_call_thought_signatures__") for m in calls):
+            models = [name for name in models if self._configs[name]["provider"] != "google"]
 
         def call(name, settings, key):
-            result = self.client(name, key, tools, schema).invoke(messages)
+            # TARZ runs tool calls itself, after confirmation and argument checks.
+            options = {}
+            history = messages
+            if settings["provider"] == "google":
+                options["automatic_function_calling"] = {"disable": True}
+            elif settings["provider"] == "groq" and groq_options:
+                options.update(groq_options)
+                if "gpt-oss" not in settings.get("model", ""):
+                    options.pop("reasoning_effort", None)
+            if calls and settings["provider"] != "google":
+                history = [
+                    AIMessage(content=visible_text(m.content), tool_calls=m.tool_calls, id=m.id)
+                    if isinstance(m, AIMessage) and m.tool_calls else m for m in messages
+                ]
+            if settings.get("model") == "openrouter/free":
+                stop = self._clock() + settings["timeout"] / 1000
+                if deadline is not None:
+                    stop = min(stop, deadline)
+                if groq_options and "max_tokens" in groq_options:
+                    options["max_tokens"] = groq_options["max_tokens"]
+                result = asyncio.run(self._free_router(name, key, tools, schema, history, options, stop))
+            else:
+                result = self.client(name, key, tools, schema).invoke(history, **options)
             if schema and result is None:
                 raise EmptyResponse(f"{name} returned no structured output")
             return result
 
-        return self.run(models, call, est_tokens=est_tokens or _estimate_tokens(messages))
+        return self.run(models, call, est_tokens=est_tokens or _estimate_tokens(messages),
+                        retry_budget_s=retry_budget_s)
 
     # ---- debugging ----
     def _label(self, scope_key: tuple) -> str:

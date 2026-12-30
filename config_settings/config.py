@@ -9,7 +9,6 @@ from dotenv import load_dotenv
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from langchain_openrouter import ChatOpenRouter
-from langchain_community.embeddings import JinaEmbeddings
 
 load_dotenv()
 
@@ -94,6 +93,8 @@ MODEL_LIMITS = {
 # Retries off: the gateway, not the SDK, decides when to switch key or model.
 # Short timeout so a voice assistant falls back quickly instead of hanging.
 _FAST = {"timeout": 12, "max_retries": 0}
+# ChatOpenRouter passes this value to timeout_ms, unlike the other chat SDKs.
+_ROUTER_CHAT = {"timeout": 12_000, "max_retries": 0}
 _NO_RETRY = {"max_retries": 0}
 
 # --- Every model config, one name each ---
@@ -101,17 +102,17 @@ MODEL_CONFIGS = {
     "tool_groq": {"provider": "groq", "model": "openai/gpt-oss-120b", "temperature": 0, **_FAST},
     "tool_groq_qwen": {"provider": "groq", "model": "qwen/qwen3.8-27b", "temperature": 0, **_FAST},
     "tool_gemini": {"provider": "google", "model": "gemini-2.5-flash", "temperature": 0, **_FAST},
-    "tool_openrouter": {"provider": "openrouter", "model": "openrouter/free", "temperature": 0, **_NO_RETRY},
+    "tool_openrouter": {"provider": "openrouter", "model": "openrouter/free", "temperature": 0, **_ROUTER_CHAT},
 
     "classify_groq": {"provider": "groq", "model": "openai/gpt-oss-120b", "temperature": 0, **_FAST},
     "classify_groq_qwen": {"provider": "groq", "model": "qwen/qwen3.8-27b", "temperature": 0, **_FAST},
     "classify_gemini": {"provider": "google", "model": "gemini-2.5-flash", "temperature": 0, **_FAST},
-    "classify_openrouter": {"provider": "openrouter", "model": "openrouter/free", "temperature": 0, **_NO_RETRY},
+    "classify_openrouter": {"provider": "openrouter", "model": "openrouter/free", "temperature": 0, **_ROUTER_CHAT},
 
     "plain_groq": {"provider": "groq", "model": "openai/gpt-oss-120b", "temperature": 0.6, **_FAST},
     "plain_groq_qwen": {"provider": "groq", "model": "qwen/qwen3.8-27b", "temperature": 0.6, **_FAST},
     "plain_gemini": {"provider": "google", "model": "gemini-2.5-flash", "temperature": 0.6, **_FAST},
-    "plain_openrouter": {"provider": "openrouter", "model": "openrouter/free", "temperature": 0.6, **_NO_RETRY},
+    "plain_openrouter": {"provider": "openrouter", "model": "openrouter/free", "temperature": 0.6, **_ROUTER_CHAT},
 
     "vision_groq": {"provider": "groq_vision", "model": "qwen/qwen3.8-27b", **_FAST},
     "vision_openrouter": {
@@ -126,7 +127,9 @@ MODEL_CONFIGS = {
     "stt_gemini": {"provider": "google", "model": "gemini-3.5-transcribe-live"},
     "grid_gemini": {"provider": "google", "model": "gemini-2.5-flash"},
     "stt_cartesia": {"provider": "cartesia", "model": "ink-2"},
-    "tts_groq": {"provider": "groq", "model": "canopylabs/orpheus-v1-english", "voice": "troy"},
+    "stt_groq": {"provider": "groq", "model": "whisper-large-v3-turbo"},
+    "tts_groq": {"provider": "groq", "model": "canopylabs/orpheus-v1-english",
+                 "voice": "troy", "max_chars": 200},
     "tts_cartesia": {
         "provider": "cartesia",
         "model": "sonic-3",
@@ -149,8 +152,7 @@ for _p in ("tool", "classify", "plain"):
     MODEL_CONFIGS[f"{_p}_anthropic"] = {
         "provider": "anthropic", "model": ANTHROPIC_MODEL, **_PAID}
 
-
-# --- NVIDIA NIM (optional, free big model): first pick for tools + classify ---
+# --- NVIDIA NIM (optional, available for explicit use) ---
 # Uses NVIDIA's OpenAI-compatible endpoint through langchain_openai.
 # .env:  NVIDIA_API_KEY=nvapi-...
 #        NVIDIA_MODEL=nvidia/nemotron-3-ultra-550b-a55b   (swap to test other big models,
@@ -184,17 +186,7 @@ def _with_paid(prefix, free):
     return paid + free
 
 
-def _nv_first(prefix, pool):
-    """Put NVIDIA at the very head of a route, only if a key is configured."""
-    if NVIDIA_ALL_KEYS:
-        print(f"[config] NVIDIA is first for the '{prefix}' route ({NVIDIA_MODEL}, "
-              f"thinking={'on' if NVIDIA_THINKING else 'off'})")
-        return [f"{prefix}_nvidia"] + pool
-    return pool
-
-
 # --- Per-route model pools: start positions rotate; unavailable models are skipped ---
-# NVIDIA sits FIRST for tool calling and classification (if NVIDIA_API_KEY is set).
 TOOL_CALLING_LLMS = _with_paid(
     "tool", ["tool_groq", "tool_groq_qwen", "tool_gemini", "tool_openrouter"])
 CLASSIFY_LLMS = _with_paid(
@@ -208,6 +200,23 @@ GRID_MODELS = ["grid_gemini"]
 TTS_MODELS = ["tts_groq", "tts_cartesia"]
 EMBEDDING_MODELS = ["jina"]
 
+# Ordered, independent Live voice routes. Only Cartesia uses the optional
+# per-direction overrides. Providers without credentials are skipped.
+LIVE_STT_MODELS = ("stt_cartesia", "stt_gemini", "stt_groq")
+LIVE_TTS_MODELS = ("tts_cartesia", "tts_groq")
+LIVE_KEY_OVERRIDES = {
+    "stt_cartesia": os.getenv("TARZ_LIVE_STT_KEY"),
+    "tts_cartesia": os.getenv("TARZ_LIVE_TTS_KEY"),
+}
+
+
+def live_speech_models(names):
+    for name in names:
+        cfg = MODEL_CONFIGS[name]
+        key = LIVE_KEY_OVERRIDES.get(name) or next(iter(API_KEYS[cfg["provider"]]), "")
+        if key:
+            yield name, cfg, key
+
 
 # --- Local models (run on your PC, no API key) ---
 LOCAL_MODELS = {
@@ -218,7 +227,7 @@ LOCAL_MODELS = {
 # --- JEV ---
 API_KEYS["jev"] = JEV_ALL_KEYS
 MODEL_CONFIGS["jev_openrouter"] = {
-    "provider": "jev", "base_url": "https://openrouter.ai/api"}
+    "provider": "jev", "model": "typesafe/jev-1.13"}
 JEV_MODELS = ["jev_openrouter"]
 
 
@@ -234,9 +243,12 @@ def make_llm(name, api_key):
     if provider == "google":
         return ChatGoogleGenerativeAI(google_api_key=api_key, **kwargs)
     if provider == "openrouter":
-        return ChatOpenRouter(api_key=api_key, **kwargs)
-    if provider == "jina":
-        return JinaEmbeddings(api_key=api_key, **kwargs)
+        model = ChatOpenRouter(api_key=api_key, **kwargs)
+        # With max_retries=0 the wrapper omits retry_config, so the SDK
+        # silently installs its own 5xx backoff. Explicit None disables it.
+        if kwargs.get("max_retries") == 0:
+            model.client.sdk_configuration.retry_config = None
+        return model
     # paid engines: lazy imports, free-only users don't need these packages
     if provider == "openai":
         from langchain_openai import ChatOpenAI
