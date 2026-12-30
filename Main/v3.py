@@ -1,6 +1,7 @@
 from dotenv import load_dotenv
 
 import threading
+from pathlib import Path
 from time import monotonic
 from datetime import datetime
 import re
@@ -1083,7 +1084,11 @@ def build_graph():
     g.add_edge("memory_extraction", "speak_output")
     g.add_edge("speak_output", END)
 
-    return g.compile()
+    graph = g.compile()
+    mermaid = graph.get_graph().draw_mermaid()
+    Path(__file__).with_name("workflow.md").write_text(
+        f"```mermaid\n{mermaid.rstrip()}\n```\n", encoding="utf-8")
+    return graph
 
 
 # ---------------- SCHEDULED RUNS ----------------
