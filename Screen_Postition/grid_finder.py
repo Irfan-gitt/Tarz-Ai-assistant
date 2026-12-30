@@ -67,12 +67,6 @@ _FAST_GRID_CONFIG = types.GenerateContentConfig(
 )
 
 
-def take_screenshot() -> Image.Image:
-    shot = pyautogui.screenshot()
-    shot.save("temp/screen.png")
-    return shot
-
-
 def draw_grid(image: Image.Image, cols: int = COLS, rows: int = ROWS) -> Image.Image:
     image = image.resize((1280, 720))
 
@@ -110,9 +104,7 @@ def draw_grid(image: Image.Image, cols: int = COLS, rows: int = ROWS) -> Image.I
                            pad, bbox[3]+pad], fill=LABEL_BG)
             draw.text((cx, cy), label, fill=LABEL_COLOR, font=font)
 
-    result = Image.alpha_composite(img, overlay).convert("RGB")
-    result.save("temp/screen_grid.png")
-    return result
+    return Image.alpha_composite(img, overlay).convert("RGB")
 
 
 def cell_to_pixels(
@@ -160,7 +152,7 @@ def grid_find(target: str) -> dict:
     print(f"\n[GridFinder] Looking for: '{target}'")
 
     t0 = time.time()
-    image = take_screenshot()
+    image = pyautogui.screenshot()
     t1 = time.time()
 
     grid_image = draw_grid(image, COLS, ROWS)
@@ -184,7 +176,6 @@ def grid_find(target: str) -> dict:
     print(f"[TIMING] gemini call: {t3-t2:.2f}s | total: {t3-t0:.2f}s")
 
     result = response.text.strip()
-    print(f"[Gemini] {result}")
 
     if "NOT_FOUND" in result:
         print("[GridFinder] Target not found retry.")
