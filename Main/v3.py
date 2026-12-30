@@ -96,9 +96,20 @@ def _approved() -> bool:
 _hooks = {"ask": None, "confirm": None, "progress": None}
 
 
-def set_ui_hooks(ask=None, confirm=None):
+def set_ui_hooks(ask=None, confirm=None, personality=None):
     """Route questions and confirmations to a desktop UI when one is present."""
     _hooks["ask"], _hooks["confirm"] = ask, confirm
+    _hooks["personality"] = personality
+
+
+def _style():
+    settings = _hooks.get("personality")
+    if not settings or _unattended():
+        return ""
+    humor, honesty = settings()
+    return (f"\nUser style preferences: humor {humor}/100 (0 is serious, 100 is playful), "
+            f"honesty {honesty}/100 (0 is tactful, 100 is blunt). Always be truthful. "
+            "Use no humor for errors, risks or approvals.")
 
 
 def set_progress_hook(hook=None):
@@ -168,19 +179,25 @@ def _as_tools(items):
         for t in items]
 
 
+# Spotify context can put the same playback request on either action route.
+MEDIA_CONTROLS = (media_play_pause, media_previous_track, media_next_track)
+MEDIA_NAMES = {t.name for t in MEDIA_CONTROLS}
+SPOTIFY_TOOLS = _as_tools([spotify_play_playlist, spotify_search_and_play])
+SPOTIFY_NAMES = {t.name for t in SPOTIFY_TOOLS}
+
 SINGLE_TOOLS = _as_tools([
     click, type_text, press_key, open_app, use_shortcut, read_screen, clipboard, wait,
     volume_control, set_alarm, set_timer,
     send_email, read_emails, search_emails, check_job_updates,
     create_event, list_events, delete_event,
     wether_app, rt_data, translate, news_update,
-    media_play_pause, media_previous_track, media_next_track,
+    *MEDIA_CONTROLS, *SPOTIFY_TOOLS,
     schedule_task, list_scheduled, cancel_scheduled,
     research_tool,
 ])
 
 DEDICATED_TOOLS = _as_tools([
-    spotify_play_playlist, spotify_search_and_play,
+    *MEDIA_CONTROLS, *SPOTIFY_TOOLS,
     whatsapp_send_message, whatsapp_call,
     discord_send_message, discord_toggle_mute, discord_toggle_deafen,
     discord_answer_call, discord_decline_call,
@@ -219,22 +236,21 @@ HANDOFF_TOOLS = {"research"}
 # #2: tools whose output is already a short, speakable confirmation. After a successful
 #     call the loop returns that output instead of spending another LLM round on "done".
 RETURN_DIRECT = {"set_timer", "set_alarm", "volume_control",
-                 "spotify_search_and_play", "spotify_play_playlist",
-                 "send_email", "create_event", "delete_event", "schedule_task", "cancel_scheduled",
-                 "media_play_pause", "media_next_track", "media_previous_track"}
+                 *SPOTIFY_NAMES, *MEDIA_NAMES,
+                 "send_email", "create_event", "delete_event", "schedule_task", "cancel_scheduled"}
 
 # #1: the planner may fill in tool + args for a single-tool step, and execute() then runs
 #     the tool with no executor LLM at all. Excluded: GUI primitives (computer_agent owns
-#     those), schedule_task (needs the ask_user / approval flow) and research (its raw
-#     output is handed to later steps and needs the LLM to summarise).
-NOT_DIRECT = {"click", "type_text", "press_key", "open_app", "use_shortcut",
+#     those), Spotify searches (preserve titles), schedule_task (ask_user / approval)
+#     and research (its raw output is handed to later steps and needs summarising).
+NOT_DIRECT = {*SPOTIFY_NAMES, "click", "type_text", "press_key", "open_app", "use_shortcut",
               "read_screen", "clipboard", "wait", "schedule_task", "research"}
 DIRECT_MAP = {t.name: t for t in SINGLE_TOOLS if t.name not in NOT_DIRECT}
 
 # Only repeat a failed standalone lookup or playback request. Writes, sends,
 # toggles, computer control and schedules always need a fresh plan.
 RETRY_TOOLS = {t.name: t for t in [*SINGLE_TOOLS, *DEDICATED_TOOLS]
-               if t.name in READ_ONLY | {"spotify_search_and_play", "spotify_play_playlist"}}
+               if t.name in READ_ONLY | SPOTIFY_NAMES}
 
 TOOL_OUT_LIMIT = 4000  # chars of raw tool output sent to the wording call
 
@@ -464,6 +480,22 @@ def _task_message(state: State, task: str) -> HumanMessage:
 
 
 def _call_tool(name: str, args: dict, tool_map: dict):
+    started = monotonic()
+    _emit_progress({"type": "tool", "name": name})
+    try:
+        result = _invoke_tool(name, args, tool_map)
+    except TaskCancelled:
+        _emit_progress({"type": "result", "name": name, "status": "stopped"})
+        raise
+    if _hooks.get("progress"):
+        _, ok = tool_result(name, result)
+        _emit_progress({"type": "result", "name": name,
+                        "status": "done" if ok else "error",
+                        "ms": round((monotonic() - started) * 1000)})
+    return result
+
+
+def _invoke_tool(name: str, args: dict, tool_map: dict):
     tool_fn = tool_map.get(name)
     if tool_fn is None:
         return f"Error: tool '{name}' is not available here."
@@ -605,7 +637,7 @@ def run_tool_agent(state: State, tools: list, branch_prompt: str, max_steps: int
 # ---------------- EXECUTION NODES ----------------
 def planned_chat(state: State) -> dict:
     # Conversation plus read-only info tools, on the warmer (plain) models.
-    return run_tool_agent(state, CHAT_TOOLS, CHAT_PROMPT, max_steps=3,
+    return run_tool_agent(state, CHAT_TOOLS, CHAT_PROMPT + _style(), max_steps=3,
                           llms=PLAIN_LLMS, allow_ask=False, with_memory=True)
 
 
@@ -619,7 +651,7 @@ def _followup_hint() -> str:
 def chat(state: State) -> dict:
     """Answer without an action plan or tool schemas. Only historical recall gets a second pass."""
     hint = _followup_hint()
-    prompt = DIRECT_CHAT + hint
+    prompt = DIRECT_CHAT + _style() + hint
     if state.get("user_profile"):
         prompt += "\n" + profile_prompt(state["user_profile"])
     messages = state["messages"][-WINDOW:]
@@ -766,8 +798,8 @@ MAX_PLAN_STEPS = 4
 def _make_plan(state: State) -> list:
     # Route the complete request, including negation, timing and prior context.
     info = (f"\n\nDirect tools (fill tool+args for these): {'; '.join(DIRECT_SIGS)}"
-            f"\nOther single tools: {', '.join(t.name for t in SINGLE_TOOLS if t.name not in DIRECT_MAP)}"
-            f"\nDedicated tools: {', '.join(t.name for t in DEDICATED_TOOLS)}")
+            f"\nOther single tools: {', '.join(sorted(NOT_DIRECT - SPOTIFY_NAMES))}"
+            f"\nDedicated tools: {', '.join(t.name for t in DEDICATED_TOOLS if t.name not in MEDIA_NAMES)}")
     hint = ""
     if not _unattended():
         fields = ", ".join(k for k, v in (
@@ -827,7 +859,11 @@ def _make_plan(state: State) -> list:
                 query = tool_args.get("query") if isinstance(
                     tool_args, dict) else None
                 entry["search_query"] = query if isinstance(query, str) else ""
-        if route == "single" and tool_name != "search_memory" and isinstance(tool_name, str) and isinstance(tool_args, dict):
+        # A fully specified media key needs no second model call or song title.
+        if (route in EXECUTORS and isinstance(tool_name, str) and tool_name in MEDIA_NAMES
+                and tool_args in (None, {})):
+            entry.update(route="single", tool=tool_name, args={})
+        elif route == "single" and tool_name != "search_memory" and isinstance(tool_name, str) and isinstance(tool_args, dict):
             entry["tool"], entry["args"] = tool_name, tool_args
         if route == "autonomous":
             args = {}
@@ -896,7 +932,9 @@ def orchastration(state: State) -> dict:
                           for r in results if r.get("text")) or UNCONFIRMED
         ok = bool(results) and all(r.get("ok") and r.get("text")
                                    for r in results)
-        _emit_progress({"type": "finished", "text": final, "ok": ok})
+        _emit_progress({"type": "finished", "text": final, "ok": ok,
+                        "statuses": ["skipped" if r.get("skipped") else "done" if r.get("ok") else "incomplete"
+                                     for r in results]})
         outcome = results[-1] if len(results) == 1 else _step(final,
                                                               ok)["last"]
         return {"plan": plan, "step_idx": idx, "results": results,
@@ -998,6 +1036,10 @@ def save_profile(state: State) -> dict:
 def memory_extraction(state: State) -> dict:
     if state.get("blocked") or _unattended():  # scheduled runs are not conversations
         return {}
+
+    # Only stream the approved text, after output checks and profile write errors.
+    if state.get("spoken"):
+        _emit_progress({"type": "reply", "text": state["spoken"], "ok": bool(state.get("last", {}).get("ok"))})
 
     masked_reply = state.get("final") or ""
     masked_user = last_user_text(state)
