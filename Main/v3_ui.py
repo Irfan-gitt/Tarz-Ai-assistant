@@ -17,6 +17,7 @@ import webview
 import keyboard
 
 import v3
+from Main.chat_history import ChatHistory
 from config_settings.config import LIVE_STT_MODELS, LIVE_TTS_MODELS, live_speech_models
 from Audio.stt import live_listen
 from Audio.tts import speak
@@ -28,6 +29,7 @@ from Tools.cancel_state import TaskCancelled, cancel_event
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_PATH = ROOT / "config_settings" / "voice_settings.json"
 DEFAULT_SETTINGS = {
+    "theme": "light", "humor": 75, "honesty": 90,
     "stt_provider": "auto", "tts_provider": "groq", "tts_enabled": False,
     "background_listening": False,
     "dock_enabled": True,
@@ -35,14 +37,19 @@ DEFAULT_SETTINGS = {
 }
 VOICE_ALLOW = {"allow", "allow it"}
 VOICE_DENY = {"deny", "deny it", "cancel", "stop", "no"}
+_MOUSE_TOOLS = {"computer_agent", "click", "whatsapp_send_message", "whatsapp_call",
+                *v3.SPOTIFY_NAMES}
 
 
 class Api:
+    _chats = None
+    _turn = None
     _live = None
     _starting_voice = None
     _voice_request = None
     _closing = False
     _overlay = None
+    _mouse_control = False
     _capturing = None
     _reading = None
 
@@ -51,7 +58,8 @@ class Api:
         self._dialog_condition = threading.Condition()
         self._dialog_answers = {}
         self._dialog_waiting = {}
-        v3.set_ui_hooks(ask=self._ask_from_ui, confirm=self._confirm_from_ui)
+        v3.set_ui_hooks(ask=self._ask_from_ui, confirm=self._confirm_from_ui,
+                        personality=lambda: (self._settings["humor"], self._settings["honesty"]))
         v3.PRINT_OUTPUT = False
         self._graph = v3.build_graph()
         v3.GRAPH = self._graph
@@ -69,6 +77,8 @@ class Api:
         v3.set_progress_hook(self._on_agent_progress)
         self._events_lock = threading.Lock()
         self._events = []
+        self._chat_id = uuid.uuid4().hex
+        self._chats = ChatHistory(Path(os.environ["LOCALAPPDATA"]) / "TARZ" / "chats.sqlite3")
         self._hotkeys = []
         try:
             self._hotkeys.append(keyboard.add_hotkey("ctrl+shift+space", self.stop_current_task))
@@ -90,6 +100,49 @@ class Api:
     def get_voice_settings(self) -> dict:
         return dict(self._settings)
 
+    def recent_chats(self):
+        return self._chats.recent()
+
+    def open_chat(self, chat_id: str, undo_id: str = ""):
+        if self._request_running.is_set() or self._capturing:
+            return {"error": "Finish this request first."}
+        with self._lock, v3.graph_lock:
+            turns, history, mapping = self._chats.open(chat_id, undo_id)
+            if not turns and not undo_id:
+                return {"error": "Chat unavailable."}
+            self._chat_id, self._history, v3.session_map = chat_id, history, mapping
+            self._display("idle", user="")
+            return {"id": chat_id, "turns": turns}
+
+    def _trace(self, **event):
+        if self._turn is not None:
+            self._turn["events"].append(event)
+            self._event(progress=event)
+
+    def _publish_reply(self, text):
+        if self._turn is None or self._turn.get("reply") or not text:
+            return
+        self._turn["reply"] = text
+        # No raw model tokens, tool payloads or unverified drafts cross the bridge.
+        with self._events_lock:
+            self._events.extend({"delta": text[i:i+160]} for i in range(0, len(text), 160))
+
+    def _finish_turn(self, status, text):
+        if self._turn is None:
+            return
+        self._publish_reply(text)
+        turn, self._turn = self._turn, None
+        turn["status"] = status
+        saved = False
+        try:
+            tags = {m.group() for msg in self._history for m in v3.TAG.finditer(str(msg.content))}
+            self._chats.append(turn, self._history, {
+                k: v for k, v in v3.session_map.items() if k in tags and not k.startswith("<SECRET_")})
+            saved = True
+        except Exception as exc:
+            self._event(error=f"Chat could not be saved ({type(exc).__name__}).")
+        self._event(complete=status, saved=saved)
+
     def get_voice_activity(self) -> dict:
         with self._voice_activity_lock:
             return {"state": self._voice_activity}
@@ -106,6 +159,11 @@ class Api:
         if self._overlay:
             self._overlay._emit(state, **data)
 
+    def _set_mouse_control(self, active: bool):
+        if self._mouse_control != active:
+            self._mouse_control = active
+            self._display(stopOnly=active)
+
     def _dismiss_overlay(self):
         self._display(dismiss=True)
 
@@ -118,6 +176,8 @@ class Api:
         if self._settings.get("dock_enabled", True) and not self._closing:
             try:
                 self._overlay._show()
+                if self._mouse_control and not self._dialog_waiting:
+                    self._display(stopOnly=True)
             except OSError as exc:
                 self._event(error=f"Could not start the overlay: {exc}")
         else:
@@ -172,8 +232,18 @@ class Api:
 
     def _on_agent_progress(self, event: dict):
         kind = event.get("type")
+        if kind == "result":
+            self._set_mouse_control(False)
+            self._trace(**event)
+            return
         if cancel_event.is_set():
             return
+        if kind == "tool" and event.get("name") in _MOUSE_TOOLS:
+            self._set_mouse_control(True)
+        if kind == "reply":
+            self._publish_reply(event["text"])
+        if kind in {"tool", "plan", "planner"}:
+            self._trace(**event)
         if kind == "plan":
             self._display("thinking", caption=event.get("active", "Planning…"))
             self._set_dock_state("working", event.get("title", "Working"),
@@ -184,6 +254,8 @@ class Api:
                 if self._dock_state.get("state") == "working":
                     self._dock_state["active"] = event.get("text", "Working…")
         elif kind == "finished":
+            if event.get("statuses"):
+                self._trace(type="steps", statuses=event["statuses"])
             with self._dock_lock:
                 ok = event.get("ok")
                 self._dock_state.update({"state": "done" if ok else "error",
@@ -204,8 +276,9 @@ class Api:
         # The chat page polls this endpoint. Follow-ups are NOT pushed from here:
         # they are asked naturally in the reply when the user greets TARZ.
         with self._events_lock:
-            events, self._events = self._events, []
-        return {"events": events}
+            end = next((i + 1 for i, e in enumerate(self._events) if "delta" in e), len(self._events))
+            events, self._events = self._events[:end], self._events[end:]
+            return {"events": events, "more": bool(self._events)}
 
     def _event(self, **data):
         with self._events_lock:
@@ -219,7 +292,7 @@ class Api:
         if not any(live_speech_models(LIVE_STT_MODELS)):
             return {"ok": False, "error": "Live recognition needs a Cartesia, Gemini or Groq key."}
         if not any(live_speech_models(LIVE_TTS_MODELS)):
-            return {"ok": False, "error": "Live playback needs a Cartesia or Groq key."}
+            return {"ok": False, "error": "Enable Windows Speech or configure a Cartesia or Groq playback key."}
         if not session_id or not sdp or len(sdp) > 65536 or "m=audio " not in sdp:
             return {"ok": False, "error": "Invalid audio offer."}
         with self._dialog_condition:
@@ -350,14 +423,17 @@ class Api:
             if self._closing or cancel_event.is_set():
                 return False if kind == "confirm" else ""
             self._dialog_waiting[dialog_id] = kind
-            self._display("acting", caption="Approval needed" if kind == "confirm" else message)
+            self._display("acting", caption="Approval needed" if kind == "confirm" else message,
+                          stopOnly=False)
         if kind == "answer":
             # Clarifying questions belong in the chat, not a system-wide popup.
-            with self._events_lock:
-                self._events.append({"question": {"id": dialog_id, "text": message}})
+            self._event(question={"id": dialog_id, "text": message})
+            self._trace(type="question", text=v3._SECRET.sub("[hidden]", message))
         else:
-            with self._events_lock:
-                self._events.append({"assistant": f"Approval required: {message}"})
+            action, args = _ApprovalPopup._parse_action(message)
+            self._event(approval={"id": dialog_id, "text": message,
+                                  "action": _ApprovalPopup._humanize_action(action) if action else "",
+                                  "fields": {k: str(v) for k, v in (args or {}).items()}})
             with self._dock_lock:
                 self._dock_state.update({"state": "approval", "title": "Approval needed",
                                          "active": message})
@@ -374,7 +450,6 @@ class Api:
             if spoken:
                 prompt = message
                 if kind == "confirm":
-                    action, args = _ApprovalPopup._parse_action(message)
                     if action:
                         # Keep private tool arguments on screen, out of speech synthesis.
                         prompt = _ApprovalPopup._humanize_action(action)
@@ -402,17 +477,28 @@ class Api:
                 self._live.interrupt()
             self._dialog_answers[dialog_id] = response
             if not cancel_event.is_set():
-                self._display("thinking", caption="Continuing…")
+                self._display("thinking", caption="Continuing…", stopOnly=self._mouse_control)
             if kind == "answer":
+                if response:
+                    self._trace(type="answer", text=v3._SECRET.sub("[hidden]", response))
                 self._event(question_closed=dialog_id)
             else:
-                self._event(user="Approved the action." if response else "Denied the action.")
+                self._event(approval_closed=dialog_id)
+                self._trace(type="decision", allowed=response)
             self._dialog_condition.notify_all()
         with self._dock_lock:
             if self._request_running.is_set() and self._dock_state.get("state") == "approval":
                 self._dock_state["state"] = "working"
                 self._dock_state["active"] = "Continuing task…"
         return True
+
+    def answer_approval(self, dialog_id: str, allow: bool) -> dict:
+        with self._dialog_condition:
+            if (type(allow) is not bool or self._dialog_waiting.get(dialog_id) != "confirm"
+                    or not self._resolve_dialog(dialog_id, allow)):
+                return {"ok": False, "error": "Approval no longer pending."}
+        get_orb().close_notification(dialog_id)
+        return {"ok": True}
 
     def answer_question(self, question_id: str, answer: str) -> dict:
         answer = (answer or "").strip()
@@ -486,6 +572,7 @@ class Api:
             if self._request_running.is_set():
                 cancel_event.set()
             self._dismiss_dialogs()
+            self._set_mouse_control(False)
             self._display("idle")
         return {"ok": True, "message": "Stopping TARZ..."}
 
@@ -516,6 +603,11 @@ class Api:
                 stop.set()
 
     def save_voice_settings(self, settings: dict) -> dict:
+        settings = {**self._settings, **settings}
+        if settings.get("theme") not in ("light", "dark", "system") or any(
+                type(settings.get(key)) is not int or not 0 <= settings[key] <= 100
+                for key in ("humor", "honesty")):
+            return {"ok": False, "error": "Invalid theme or personality setting."}
         stt = settings.get("stt_provider", self._settings["stt_provider"])
         tts = settings.get("tts_provider", self._settings["tts_provider"])
         if stt not in {"auto", "gemini", "cartesia"}:
@@ -525,18 +617,20 @@ class Api:
         try:
             speed = min(1.5, max(0.5, float(settings.get("speed", 1.0))))
             volume = min(1.0, max(0.0, float(settings.get("volume", 1.0))))
-            devices = self.get_audio_devices()
+            changed = any(settings[k] != self._settings[k] for k in ("input_device", "output_device"))
+            devices = self.get_audio_devices() if changed else None
             input_device = settings.get("input_device")
             output_device = settings.get("output_device")
             input_device = int(input_device) if input_device not in (None, "") else None
             output_device = int(output_device) if output_device not in (None, "") else None
-            if input_device is not None and input_device not in {d["id"] for d in devices["inputs"]}:
+            if devices and input_device is not None and input_device not in {d["id"] for d in devices["inputs"]}:
                 raise ValueError("Selected microphone is not available.")
-            if output_device is not None and output_device not in {d["id"] for d in devices["outputs"]}:
+            if devices and output_device is not None and output_device not in {d["id"] for d in devices["outputs"]}:
                 raise ValueError("Selected speaker is not available.")
         except (TypeError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
-        self._settings = {
+        updated = {
+            "theme": settings["theme"], "humor": settings["humor"], "honesty": settings["honesty"],
             "stt_provider": stt, "tts_provider": tts,
             "tts_enabled": bool(settings.get("tts_enabled", self._settings["tts_enabled"])),
             "background_listening": bool(settings.get("background_listening", self._settings["background_listening"])),
@@ -544,7 +638,10 @@ class Api:
             "input_device": input_device, "output_device": output_device,
             "speed": speed, "volume": volume,
         }
-        SETTINGS_PATH.write_text(json.dumps(self._settings, indent=2), encoding="utf-8")
+        tmp = SETTINGS_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+        tmp.replace(SETTINGS_PATH)
+        self._settings = updated
         self._sync_listener()
         self._sync_overlay()
         return {"ok": True, "settings": dict(self._settings)}
@@ -620,6 +717,10 @@ class Api:
                 cancel_event.clear()
                 self._request_running.set()
             self._set_dock_state("working", text, "Thinking…")
+            if self._chats:
+                self._turn = {"id": uuid.uuid4().hex, "chat": self._chat_id,
+                              "user": v3._SECRET.sub("[hidden]", text), "events": []}
+                self._event(start={**self._turn, "events": []})
             self._display("thinking", user=text, caption="Thinking…")
             background_voice = not self._live and not voice and bool(self._settings.get("background_listening"))
             try:
@@ -639,6 +740,7 @@ class Api:
                 read_aloud = not voice and self._settings["tts_enabled"] and self._settings["tts_provider"] != "off"
                 if cancel_event.is_set():
                     raise TaskCancelled()
+                self._publish_reply(reply)
                 if not voice and not read_aloud:
                     self._display("done", caption=reply, error=not ok)
                 if read_aloud and live:
@@ -651,27 +753,35 @@ class Api:
                     except Exception as exc:
                         # A playback failure cannot undo a completed action.
                         print(f"[speech] Playback stopped: {type(exc).__name__}")
+                self._finish_turn("done" if ok else "error", reply)
                 return {"ok": True, "reply": reply} if ok else {"ok": False, "error": reply}
             except TaskCancelled:
                 if not voice or voice.turn == number:
                     self._display("idle")
                 self._set_dock_state("error", text, "Stopped.")
+                self._finish_turn("stopped", "Stopped. Completed steps are shown in Activity.")
                 return {"ok": False, "error": "Request cancelled.", "cancelled": True}
             except Exception as exc:
                 self._display("done", caption="Task failed", error=True)
                 self._set_dock_state("error", text, f"Task failed: {type(exc).__name__}")
+                self._finish_turn("error", f"Task failed ({type(exc).__name__}).")
                 if voice:
                     return {"ok": False, "error": "I couldn't finish that request."}
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             finally:
+                self._set_mouse_control(False)
                 self._voice_request = None
                 self._request_running.clear()
                 if background_voice:
                     self._set_voice_activity("listening")
 
     def new_chat(self) -> bool:
-        with self._lock:
+        if self._request_running.is_set() or self._capturing:
+            return False
+        with self._lock, v3.graph_lock:
+            self._chat_id = uuid.uuid4().hex
             self._history = []
+            v3.session_map = {}
             self._display("idle", user="")
         return True
 
@@ -680,8 +790,12 @@ if __name__ == "__main__":
     os.chdir(ROOT)
     api = Api()
     page = ROOT / "tarz-ui" / "screens" / "chat.html"
-    window = webview.create_window("TARZ", page.as_uri(), js_api=api, width=1280, height=800,
+    theme = api.get_voice_settings()["theme"]
+    window = webview.create_window("TARZ", page.as_uri() + "#" + theme, js_api=api, width=1280, height=800,
+                                   hidden=True,
+                                   background_color="#14161A" if theme == "dark" else "#FAFAF8",
                                    min_size=(720, 560), resizable=True)
+    window.events.loaded += window.show
     window.events.loaded += api._sync_overlay
     api.set_main_window(window)
     window.events.loaded += api._sync_listener
