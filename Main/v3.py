@@ -46,7 +46,7 @@ from Tools.Dedicated_Tools.file_manager import FILE_TOOLS, RISKY as FILE_MANAGER
 from Tools.Dedicated_Tools.excel_tool import EXCEL_TOOLS, RISKY as EXCEL_RISKY
 from Tools.scheduler import schedule_task, list_scheduled, cancel_scheduled, start as start_scheduler
 
-from Tools.Autonomous_layer.autonomous_agent import computer_agent, set_human_hooks
+from Tools.Autonomous_layer.autonomous_agent import computer_agent, set_human_hooks, verified_link
 from Tools.research_tool import research as research_tool
 
 from Actions.execute_action import click, type_text, press_key, read_screen, open_app, volume_control, wether_app, use_shortcut, set_alarm, news_update, set_timer, translate, clipboard, wait
@@ -231,6 +231,9 @@ EXECUTORS = {
 
 # tools whose raw output is passed on to later plan steps
 HANDOFF_TOOLS = {"research"}
+LINK_MESSAGE_FIELDS = {"whatsapp_send_message": "message", "discord_send_message": "message",
+                       "telegram_message_user": "query"}
+LINK_TOKEN = "<COPIED_LINK>"
 
 # ---------------- DIRECT DISPATCH (NEW) ----------------
 # #2: tools whose output is already a short, speakable confirmation. After a successful
@@ -555,6 +558,11 @@ def run_tool_agent(state: State, tools: list, branch_prompt: str, max_steps: int
     if allow_ask:
         tools = [*tools, ask_user]
     tool_map = {t.name: t for t in tools}
+    link_sources = [r["copied_link_seq"] for r in _step_inputs(state)
+                    if r.get("ok") and r.get("copied_link_seq")]
+    if link_sources and LINK_MESSAGE_FIELDS.keys() & tool_map.keys():
+        branch_prompt += (f"\nUse {LINK_TOKEN} in the requested outgoing message for the verified link. "
+                          "The host inserts the exact URL before asking for approval. Never guess the URL.")
 
     if with_memory and state.get("user_profile"):
         context = profile_prompt(state["user_profile"])
@@ -608,6 +616,16 @@ def run_tool_agent(state: State, tools: list, branch_prompt: str, max_steps: int
                     return finish(answer.reply, False, stop=True)
                 result = answer.text
             else:
+                field = LINK_MESSAGE_FIELDS.get(name)
+                if field and name in tool_map:
+                    body = args.get(field)
+                    if link_sources or LINK_TOKEN in str(body):
+                        if len(link_sources) != 1 or not isinstance(body, str) or body.count(LINK_TOKEN) != 1:
+                            return finish("I couldn't match the copied link to this message. Nothing sent.", False)
+                        link = verified_link(link_sources[0])
+                        if not link or _SECRET.search(link):
+                            return finish("I couldn't verify the same clipboard link. Nothing sent.", False)
+                        args = {**args, field: body.replace(LINK_TOKEN, link)}
                 result = _call_tool(name, args, tool_map)
                 text, ok = tool_result(name, result)
                 if not ok:
@@ -781,7 +799,11 @@ def execute(state: State) -> dict:
             args["reference_data"] = mask_pii(data, session_map)[0]
         result = _call_tool("computer_agent", args, {
                             "computer_agent": computer_agent})
-        return _step(*tool_result("computer_agent", result), stop=_stop_plan(result))
+        step = _step(*tool_result("computer_agent", result), stop=_stop_plan(result))
+        if step["last"]["ok"] and result.get("copied_link_seq"):
+            step["last"]["copied_link_seq"] = result["copied_link_seq"]
+            _emit_progress({"type": "activity", "text": "Link copied to the clipboard"})
+        return step
     tools, prompt, max_steps = EXECUTORS[route]
     # A research step may ONLY research. With GUI tools in reach it kept going and tried
     # to do the rest of the request (open Excel, click, type). Later plan steps do that.
@@ -807,47 +829,68 @@ def _make_plan(state: State) -> list:
         hint = MEMORY_PLAN + "\nAvailable profile fields: " + \
             (fields or "none")
         hint += _followup_hint()
-    sys_msg = SystemMessage(content=PLANNER_PROMPT + info + hint)
-    try:
-        raw = get_gateway().invoke(
-            CLASSIFY_LLMS, [sys_msg, *state["messages"][-WINDOW:]],
-            retry_budget_s=CHAT_RETRY_BUDGET).content
-        raw = visible_text(raw, separator="").strip()
-        raw = raw.removeprefix("```json").removeprefix(
-            "```").removesuffix("```").strip()
-        if raw.startswith("{"):
-            data = [json.loads(raw)]
-        else:
-            # A complete array can be followed by a stray closing bracket.
-            # Never guess missing steps or accept a second payload.
-            data, end = json.JSONDecoder().raw_decode(raw)
-            if raw[end:].strip() not in ("", "]"):
-                return []
-    except AllModelsFailed:
-        print("[plan] No planner model available")
-        return []
-    except ValueError:
-        print("[plan] Invalid planner JSON")
-        return []
-    if not isinstance(data, list) or len(data) > MAX_PLAN_STEPS:
-        return []
+    # Gateway fallback covers transport failures. A successful response can
+    # still be empty or malformed. Retry only planning, before any tool runs.
+    prompt = PLANNER_PROMPT + info + hint
+    deadline = monotonic() + CHAT_RETRY_BUDGET
+    for attempt in range(2):
+        check_cancel()
+        messages = [SystemMessage(content=prompt), *state["messages"][-WINDOW:]]
+        response = get_gateway().invoke(
+            CLASSIFY_LLMS, messages, retry_budget_s=max(0, deadline - monotonic()))
+        check_cancel()
+        raw = visible_text(response.content, separator="").strip()
+        try:
+            return _parse_plan(raw)
+        except json.JSONDecodeError:
+            reason = "Invalid planner JSON"
+        except ValueError as exc:
+            reason = str(exc)
+        retry = (attempt == 0 and bool(last_user_text(state)) and monotonic() < deadline)
+        print(f"[plan] {reason} (attempt {attempt + 1})")
+        _emit_progress({"type": "planner", "reason": reason, "retry": retry})
+        if not retry:
+            break
+        prompt += (f"\nPrevious response rejected: {reason}. Re-plan the entire request. "
+                   "Return one JSON array only. Every action needs a route and a nonempty task. "
+                   "Keep all conditions, negations, timing and dependencies.")
+    return []
+
+
+def _parse_plan(raw: str) -> list:
+    """Validate the entire reply before exposing any executable step."""
+    if raw.startswith("```") and raw.endswith("```"):
+        raw = raw[3:-3].strip()
+        if raw[:4].lower() == "json":
+            raw = raw[4:].strip()
+    if not raw:
+        raise ValueError("Empty planner response")
+    data, end = json.JSONDecoder().raw_decode(raw)
+    # Accept one spare closing bracket after a complete array, never another payload.
+    tail = raw[end:].strip()
+    if tail and not (isinstance(data, list) and tail == "]"):
+        raise ValueError("Unexpected data after plan")
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list) or not 1 <= len(data) <= MAX_PLAN_STEPS:
+        raise ValueError("Invalid number of plan steps")
 
     plan = []
     for s in data:
         if not isinstance(s, dict):
-            return []
+            raise ValueError("Invalid plan step")
         route, task = s.get("route"), s.get("task", "")
         if not isinstance(route, str) or route not in ROUTES or not isinstance(task, str):
-            return []
+            raise ValueError("Invalid route or task")
         if route != "chat" and not task.strip():
-            return []
+            raise ValueError("Missing action task")
         entry = {"route": route, "task": task}
         if "requires_success" in s:
             required = s["requires_success"]
             if (not isinstance(required, list) or len(required) > len(plan)
                     or any(type(n) is not int or not 1 <= n <= len(plan) for n in required)
                     or len(set(required)) != len(required)):
-                return []
+                raise ValueError("Invalid step dependencies")
             entry["requires_success"] = required
         tool_name, tool_args = s.get("tool"), s.get("args")
         if not plan and not _unattended():
@@ -869,23 +912,25 @@ def _make_plan(state: State) -> list:
             args = {}
             # Accept only the desktop fields, including providers that put them under args.
             nested = tool_args if isinstance(tool_args, dict) else {}
-            for key in ("steps", "download_count", "file_hint"):
+            for key in ("steps", "download_count", "file_hint", "clipboard_output"):
                 if key in s and key in nested and s[key] != nested[key]:
-                    return []
+                    raise ValueError("Conflicting desktop arguments")
                 if key in s or key in nested:
                     args[key] = s.get(key, nested.get(key))
             if "steps" in args:
                 steps = args["steps"]
                 if (not isinstance(steps, list) or not 1 <= len(steps) <= 6
                         or any(not isinstance(goal, str) or not goal.strip() for goal in steps)):
-                    return []
+                    raise ValueError("Invalid desktop steps")
                 args["steps"] = [goal.strip() for goal in steps]
             if "download_count" in args:
                 count = args["download_count"]
                 if type(count) is not int or count < 1:
-                    return []
+                    raise ValueError("Invalid download count")
             if "file_hint" in args and not isinstance(args["file_hint"], str):
-                return []
+                raise ValueError("Invalid file hint")
+            if "clipboard_output" in args and args["clipboard_output"] not in ("link", "text"):
+                raise ValueError("Invalid clipboard output")
             entry["args"] = args
         plan.append(entry)
     print("[plan] " +
@@ -899,10 +944,16 @@ def orchastration(state: State) -> dict:
     plan = state.get("plan")
     context = {}
     if not plan:                                        # new turn
-        plan, idx, results = _make_plan(state), 0, []
+        idx, results = 0, []
+        failure = "The planner returned an invalid response."
+        try:
+            plan = _make_plan(state)
+        except AllModelsFailed:
+            plan = []
+            failure = "The planner is unavailable."
+            _emit_progress({"type": "planner", "reason": "Planner unavailable", "retry": False})
         if not plan:
-            results = [
-                _step("I couldn't make a valid plan. No action was taken.", False)["last"]]
+            results = [_step(f"{failure} No action was taken.", False)["last"]]
         else:
             context = retrieval(plan[0])
             if "search_query" in plan[0] and not context.get("memory_ctx"):
